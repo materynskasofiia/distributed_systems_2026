@@ -1,0 +1,12 @@
+[project]
+name = "replicated-log"
+version = "0.1.0"
+requires-python = ">=3.9"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+log_cli = true
+log_cli_level = "INFO"
+log_cli_format = "%(asctime)s.%(msecs)03d %(levelname)-5s %(name)s | %(message)s"
+log_cli_date_format = "%H:%M:%S"

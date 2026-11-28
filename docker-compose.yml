@@ -1,0 +1,33 @@
+# Master + 2 secondaries. Secondary delays are configurable to show blocking replication:
+#   S1_DELAY=5 S2_DELAY=6 docker compose up --build
+# Published ports are bound to 127.0.0.1, so they are reachable from this machine only.
+services:
+  master:
+    build: .
+    environment:
+      ROLE: master
+      NODE_ID: master
+      SECONDARIES: http://secondary1:8000,http://secondary2:8000
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      - secondary1
+      - secondary2
+
+  secondary1:
+    build: .
+    environment:
+      ROLE: secondary
+      NODE_ID: secondary1
+      REPLICATION_DELAY: ${S1_DELAY:-2}
+    ports:
+      - "127.0.0.1:8001:8000"
+
+  secondary2:
+    build: .
+    environment:
+      ROLE: secondary
+      NODE_ID: secondary2
+      REPLICATION_DELAY: ${S2_DELAY:-4}
+    ports:
+      - "127.0.0.1:8002:8000"

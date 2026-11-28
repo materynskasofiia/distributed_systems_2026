@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+e2e_iteration1.log
+
+# Local only: lecture notes and Claude Code instructions
+docs/
+CLAUDE.md

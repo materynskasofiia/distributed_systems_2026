@@ -1,0 +1,67 @@
+"""HTTP APIs.
+
+Public API
+  master:     POST /messages {"message": "..."}  -> 201 {"id": 1, "message": "..."}
+              GET  /messages                      -> [{"id": 1, "message": "..."}, ...]
+  secondary:  GET  /messages                      -> same format
+Internal (master -> secondary; not part of the client API, by convention)
+  secondary:  POST /replicate {"id": 1, "message": "..."} -> {"ack": 1}
+"""
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from typing import Any, Dict, List, Optional
+
+from fastapi import FastAPI
+from pydantic import BaseModel
+
+from replicated_log.core.master import MasterNode
+from replicated_log.core.models import Message
+from replicated_log.core.secondary import SecondaryNode
+from replicated_log.http.http_transport import HttpTransport
+
+
+class AppendRequest(BaseModel):
+    message: str
+
+
+class ReplicateRequest(BaseModel):
+    id: int
+    message: str
+
+
+def create_master_app(node: MasterNode, transport: Optional[HttpTransport] = None) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        yield
+        if transport is not None:
+            await transport.aclose()
+
+    app = FastAPI(title=f"Replicated log master ({node.node_id})", lifespan=lifespan)
+
+    @app.post("/messages", status_code=201)
+    async def append_message(request: AppendRequest) -> Dict[str, Any]:
+        # Blocks until every secondary has ACKed (iteration 1: fully synchronous).
+        message = await node.append(request.message)
+        return message.to_dict()
+
+    @app.get("/messages")
+    async def list_messages() -> List[Dict[str, Any]]:
+        return [m.to_dict() for m in node.list_messages()]
+
+    return app
+
+
+def create_secondary_app(node: SecondaryNode) -> FastAPI:
+    app = FastAPI(title=f"Replicated log secondary ({node.node_id})")
+
+    @app.post("/replicate")
+    async def replicate(request: ReplicateRequest) -> Dict[str, int]:
+        await node.receive(Message(id=request.id, text=request.message))
+        return {"ack": request.id}
+
+    @app.get("/messages")
+    async def list_messages() -> List[Dict[str, Any]]:
+        return [m.to_dict() for m in node.list_messages()]
+
+    return app

@@ -1,0 +1,54 @@
+"""The HTTP API and HttpTransport, wired together in-process (no network, no Docker)."""
+from __future__ import annotations
+
+import time
+
+import httpx
+
+from replicated_log.core.master import MasterNode
+from replicated_log.core.secondary import SecondaryNode
+from replicated_log.http.apps import create_master_app, create_secondary_app
+from replicated_log.http.http_transport import HttpTransport
+
+S1, S2 = "http://secondary1", "http://secondary2"
+
+
+async def test_post_replicates_over_http_and_blocks_on_slow_secondary():
+    secondary1 = SecondaryNode("secondary1")
+    secondary2 = SecondaryNode("secondary2", delay=1.0)
+    s1_app, s2_app = create_secondary_app(secondary1), create_secondary_app(secondary2)
+
+    # Route the master's outgoing HTTP calls to the in-process secondary apps.
+    network = httpx.AsyncClient(mounts={
+        S1: httpx.ASGITransport(app=s1_app),
+        S2: httpx.ASGITransport(app=s2_app),
+    })
+    transport = HttpTransport(client=network)
+    master_app = create_master_app(MasterNode("master", transport, [S1, S2]), transport)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=master_app),
+                                 base_url="http://master") as client:
+        started = time.monotonic()
+        response = await client.post("/messages", json={"message": "m1"})
+        elapsed = time.monotonic() - started
+        assert response.status_code == 201
+        assert response.json() == {"id": 1, "message": "m1"}
+        assert elapsed >= 1.0, "POST must wait for the delayed secondary's ACK"
+
+        await client.post("/messages", json={"message": "m2"})
+        expected = [{"id": 1, "message": "m1"}, {"id": 2, "message": "m2"}]
+        assert (await client.get("/messages")).json() == expected
+
+    for app in (s1_app, s2_app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://s") as client:
+            assert (await client.get("/messages")).json() == expected
+
+    await transport.aclose()
+
+
+async def test_post_rejects_invalid_body():
+    master_app = create_master_app(MasterNode("master", HttpTransport(), []))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=master_app),
+                                 base_url="http://master") as client:
+        assert (await client.post("/messages", json={"text": "wrong field"})).status_code == 422
