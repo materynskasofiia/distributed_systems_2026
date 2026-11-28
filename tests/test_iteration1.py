@@ -2,37 +2,11 @@
 from __future__ import annotations
 
 import asyncio
-import time
 
-import pytest
-
-from replicated_log.core.master import MasterNode
 from replicated_log.core.secondary import SecondaryNode
-from tests.harness.mocked_transport import MockedTransport
+from tests.helpers import TOLERANCE, texts, timed
 
-TOLERANCE = 0.5  # seconds of scheduling slack allowed on top of the expected delay
-
-
-def texts(node) -> list:
-    return [m.text for m in node.list_messages()]
-
-
-async def timed(coro):
-    started = time.monotonic()
-    result = await coro
-    return result, time.monotonic() - started
-
-
-@pytest.fixture
-def cluster():
-    transport = MockedTransport()
-    secondary1 = SecondaryNode("secondary1")
-    secondary2 = SecondaryNode("secondary2")
-    transport.register(secondary1)
-    transport.register(secondary2)
-    master = MasterNode("master", transport, [secondary1.node_id, secondary2.node_id])
-    return transport, master, secondary1, secondary2
-
+# `cluster` fixture: tests/conftest.py
 
 async def test_harness_scenario_from_task(cluster):
     """The scenario from the task description, step by step."""

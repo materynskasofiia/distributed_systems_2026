@@ -1,7 +1,9 @@
 """HTTP APIs.
 
 Public API
-  master:     POST /messages {"message": "..."}  -> 201 {"id": 1, "message": "..."}
+  master:     POST /messages {"message": "...", "w": 2} -> 201 {"id": 1, "message": "..."}
+                  w (optional) = write concern: how many nodes, the master included, must
+                  have the message before the reply. 1..1+secondaries; default: all.
               GET  /messages                      -> [{"id": 1, "message": "..."}, ...]
   secondary:  GET  /messages                      -> same format
 Internal (master -> secondary; not part of the client API, by convention)
@@ -12,7 +14,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
 from replicated_log.core.master import MasterNode
@@ -23,6 +25,7 @@ from replicated_log.http.http_transport import HttpTransport
 
 class AppendRequest(BaseModel):
     message: str
+    w: Optional[int] = None  # write concern; None = wait for all nodes
 
 
 class ReplicateRequest(BaseModel):
@@ -41,8 +44,11 @@ def create_master_app(node: MasterNode, transport: Optional[HttpTransport] = Non
 
     @app.post("/messages", status_code=201)
     async def append_message(request: AppendRequest) -> Dict[str, Any]:
-        # Blocks until every secondary has ACKed (iteration 1: fully synchronous).
-        message = await node.append(request.message)
+        # Blocks until w nodes (the master included) have the message.
+        try:
+            message = await node.append(request.message, w=request.w)
+        except ValueError as error:  # w out of range
+            raise HTTPException(status_code=422, detail=str(error))
         return message.to_dict()
 
     @app.get("/messages")

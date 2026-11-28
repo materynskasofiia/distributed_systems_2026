@@ -1,6 +1,7 @@
 """The HTTP API and HttpTransport, wired together in-process (no network, no Docker)."""
 from __future__ import annotations
 
+import asyncio
 import time
 
 import httpx
@@ -47,8 +48,32 @@ async def test_post_replicates_over_http_and_blocks_on_slow_secondary():
     await transport.aclose()
 
 
+async def test_post_with_w1_does_not_wait_for_slow_secondary():
+    secondary = SecondaryNode("secondary1", delay=1.0)
+    network = httpx.AsyncClient(mounts={S1: httpx.ASGITransport(app=create_secondary_app(secondary))})
+    transport = HttpTransport(client=network)
+    master = MasterNode("master", transport, [S1])
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_master_app(master)),
+                                 base_url="http://master") as client:
+        started = time.monotonic()
+        response = await client.post("/messages", json={"message": "m1", "w": 1})
+        assert response.status_code == 201
+        assert time.monotonic() - started < 0.5
+        assert secondary.list_messages() == []  # still replicating in the background
+
+    await asyncio.sleep(1.2)
+    assert [m.text for m in secondary.list_messages()] == ["m1"]
+    await transport.aclose()
+
+
 async def test_post_rejects_invalid_body():
-    master_app = create_master_app(MasterNode("master", HttpTransport(), []))
+    master_app = create_master_app(MasterNode("master", HttpTransport(), ["http://s1", "http://s2"]))
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=master_app),
                                  base_url="http://master") as client:
         assert (await client.post("/messages", json={"text": "wrong field"})).status_code == 422
+        for w in (0, 4):
+            response = await client.post("/messages", json={"message": "m", "w": w})
+            assert response.status_code == 422
+            assert "w must be between 1 and 3" in response.json()["detail"]
+        assert (await client.get("/messages")).json() == []
