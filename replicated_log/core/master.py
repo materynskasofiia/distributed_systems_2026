@@ -13,14 +13,23 @@ async def wait_for_acks(tasks: Sequence["asyncio.Future[None]"], needed: int) ->
     """Block until `needed` of the replication tasks have completed (ACKed).
 
     Whichever tasks finish first count - we don't wait for specific secondaries.
+    A failed delivery only fails the wait once `needed` ACKs can no longer be reached
+    (e.g. with w=2, one secondary failing is fine as long as another one ACKs).
     Tasks still running when we return are NOT cancelled: they keep replicating in
     the background.
     """
     if needed <= 0:
         return
-    acked = 0
+    allowed_failures = len(tasks) - needed
+    acked = failed = 0
     for next_done in asyncio.as_completed(tasks):
-        await next_done  # re-raises if that delivery failed
+        try:
+            await next_done
+        except Exception:
+            failed += 1
+            if failed > allowed_failures:
+                raise  # not enough secondaries left to satisfy the write concern
+            continue
         acked += 1
         if acked >= needed:
             return

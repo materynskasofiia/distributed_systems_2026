@@ -55,7 +55,7 @@ async def test_concurrent_clients_are_not_serialized(cluster):
     transport.set_delay(master, secondary1, 1)
 
     _, elapsed = await timed(asyncio.gather(master.append("a"), master.append("b")))
-    assert elapsed < 1 + TOLERANCE
+    assert 1 <= elapsed < 1 + TOLERANCE, "both must wait for the slow ACK, in parallel"
     assert texts(master) == ["a", "b"]
     assert texts(secondary1) == ["a", "b"]
     assert texts(secondary2) == ["a", "b"]

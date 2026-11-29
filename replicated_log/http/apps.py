@@ -15,7 +15,7 @@ from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictInt
 
 from replicated_log.core.master import MasterNode
 from replicated_log.core.models import Message
@@ -25,7 +25,9 @@ from replicated_log.http.http_transport import HttpTransport
 
 class AppendRequest(BaseModel):
     message: str
-    w: Optional[int] = None  # write concern; None = wait for all nodes
+    # Write concern; None = wait for all nodes. Strict: true, "2" or 2.0 are rejected,
+    # not silently converted.
+    w: Optional[StrictInt] = None
 
 
 class ReplicateRequest(BaseModel):

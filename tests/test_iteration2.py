@@ -6,8 +6,10 @@ import time
 
 import pytest
 
+from replicated_log.core.master import MasterNode
 from replicated_log.core.models import Message
 from replicated_log.core.secondary import SecondaryNode
+from tests.harness.mocked_transport import MockedTransport
 from tests.helpers import TOLERANCE, eventually, texts, timed
 
 SLOW = 2.0  # artificial delay on the slow secondary (the task suggests 5-10s; the e2e script uses 10s)
@@ -106,14 +108,50 @@ async def test_w2_returns_after_the_fastest_secondary(cluster, slow):
 
 async def test_w1_replicates_in_the_background(cluster):
     transport, master, secondary1, secondary2 = cluster
-    transport.set_delay(master, secondary1, 0.5)
-    transport.set_delay(master, secondary2, 0.5)
+    transport.set_delay(master, secondary1, 1)
+    transport.set_delay(master, secondary2, 1)
 
     _, elapsed = await timed(master.append("m1", w=1))
-    assert elapsed < 0.1
+    assert elapsed < TOLERANCE
     assert texts(master) == ["m1"]
     assert texts(secondary1) == texts(secondary2) == []
     await eventually(lambda: texts(secondary1) == texts(secondary2) == ["m1"])
+
+
+class RefusingTransport(MockedTransport):
+    """Delivery to the `refused` secondaries fails at once, like a connection refused."""
+
+    def __init__(self, refused) -> None:
+        super().__init__()
+        self.refused = set(refused)
+
+    async def replicate(self, source, target, message):
+        if target in self.refused:
+            raise ConnectionError(f"{target} refused the connection")
+        await super().replicate(source, target, message)
+
+
+def cluster_refusing(*refused):
+    transport = RefusingTransport(refused)
+    secondaries = [SecondaryNode("secondary1"), SecondaryNode("secondary2")]
+    for node in secondaries:
+        transport.register(node)
+    return MasterNode("master", transport, [s.node_id for s in secondaries]), secondaries
+
+
+async def test_w2_tolerates_one_failing_secondary():
+    """w=2 is satisfied by the healthy secondary; the failing one doesn't fail the append."""
+    master, (secondary1, secondary2) = cluster_refusing("secondary1")
+    await master.append("m1", w=2)
+    assert texts(secondary2) == ["m1"]
+    assert texts(secondary1) == []
+
+
+@pytest.mark.parametrize("w, refused", [(3, ["secondary1"]), (2, ["secondary1", "secondary2"])])
+async def test_append_fails_when_write_concern_is_unreachable(w, refused):
+    master, _ = cluster_refusing(*refused)
+    with pytest.raises(ConnectionError):
+        await master.append("m1", w=w)
 
 
 @pytest.mark.parametrize("w", [0, -1, 4])

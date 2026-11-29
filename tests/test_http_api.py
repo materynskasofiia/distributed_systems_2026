@@ -1,7 +1,6 @@
 """The HTTP API and HttpTransport, wired together in-process (no network, no Docker)."""
 from __future__ import annotations
 
-import asyncio
 import time
 
 import httpx
@@ -10,6 +9,7 @@ from replicated_log.core.master import MasterNode
 from replicated_log.core.secondary import SecondaryNode
 from replicated_log.http.apps import create_master_app, create_secondary_app
 from replicated_log.http.http_transport import HttpTransport
+from tests.helpers import eventually
 
 S1, S2 = "http://secondary1", "http://secondary2"
 
@@ -62,8 +62,7 @@ async def test_post_with_w1_does_not_wait_for_slow_secondary():
         assert time.monotonic() - started < 0.5
         assert secondary.list_messages() == []  # still replicating in the background
 
-    await asyncio.sleep(1.2)
-    assert [m.text for m in secondary.list_messages()] == ["m1"]
+    await eventually(lambda: [m.text for m in secondary.list_messages()] == ["m1"])
     await transport.aclose()
 
 
@@ -76,4 +75,6 @@ async def test_post_rejects_invalid_body():
             response = await client.post("/messages", json={"message": "m", "w": w})
             assert response.status_code == 422
             assert "w must be between 1 and 3" in response.json()["detail"]
+        for w in (True, "2", 2.0):  # not silently converted to an int
+            assert (await client.post("/messages", json={"message": "m", "w": w})).status_code == 422
         assert (await client.get("/messages")).json() == []

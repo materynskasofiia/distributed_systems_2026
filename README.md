@@ -34,8 +34,10 @@ first.
 | `3` | both secondaries ACK |
 | omitted | all secondaries ACK (iteration 1 behaviour) |
 
-Valid values are `1` to `1 + number of secondaries`; anything else gets `422`. Slower
-replications are never cancelled. Clients don't block each other: a `w=1` append returns
+Valid values are integers from `1` to `1 + number of secondaries`; anything else
+(including `true`, `"2"` or `2.0`) gets `422`. A failing secondary only fails the append
+when `w` can no longer be met: with `w=2`, one failure is fine as long as another
+secondary ACKs. Slower replications are never cancelled. Clients don't block each other: a `w=1` append returns
 immediately even while a `w=3` append is still waiting.
 
 ### Total order
