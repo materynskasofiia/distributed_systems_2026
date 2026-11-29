@@ -47,17 +47,23 @@ async def test_acceptance_scenario(cluster):
     await eventually(lambda: texts(secondary2) == all_four, timeout=SLOW)
 
 
-async def test_reorder_messages(cluster):
-    """The reorder scenario from the task: S1 receives m2 before m1 but lists m1, m2."""
-    transport, master, secondary1, secondary2 = cluster
+def record_arrivals(secondary: SecondaryNode) -> list:
+    """Return a list that fills with message texts in the order `secondary` receives them."""
     arrivals = []
-    original_receive = secondary1.receive
+    original_receive = secondary.receive
 
     async def recording_receive(message):
         arrivals.append(message.text)
         await original_receive(message)
 
-    secondary1.receive = recording_receive
+    secondary.receive = recording_receive
+    return arrivals
+
+
+async def test_reorder_messages(cluster):
+    """The reorder scenario from the task: S1 receives m2 before m1 but lists m1, m2."""
+    transport, master, secondary1, secondary2 = cluster
+    arrivals = record_arrivals(secondary1)
 
     transport.reorder_messages(master, secondary1, messages_count=2)
     # w=1: S1 doesn't ACK m1 until m2 arrives, so waiting for it would never finish.
@@ -68,6 +74,22 @@ async def test_reorder_messages(cluster):
     assert arrivals == ["m2", "m1"], "the harness must really reorder"
     assert texts(secondary1) == ["m1", "m2"]
     await eventually(lambda: texts(secondary2) == ["m1", "m2"])
+
+
+async def test_reorder_with_concurrent_clients_at_full_write_concern(cluster):
+    """Reordering isn't only a w=1 thing: two clients writing at once with w=3 have both
+    messages in flight together, so the network can swap them - and both appends still
+    complete once S1 has ACKed both."""
+    transport, master, secondary1, secondary2 = cluster
+    arrivals = record_arrivals(secondary1)
+    transport.reorder_messages(master, secondary1, messages_count=2)
+
+    m1, m2 = await asyncio.gather(master.append("m1", w=3), master.append("m2", w=3))
+
+    assert (m1.id, m2.id) == (1, 2)
+    assert arrivals == ["m2", "m1"], "the harness must really reorder"
+    # w=3: both appends returned only after both secondaries ACKed, so no waiting here.
+    assert texts(master) == texts(secondary1) == texts(secondary2) == ["m1", "m2"]
 
 
 @pytest.mark.parametrize("slow", ["secondary1", "secondary2"])
