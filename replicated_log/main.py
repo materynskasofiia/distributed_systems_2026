@@ -11,6 +11,10 @@
                      attempt to that secondary times out.
   RETRY_INITIAL_DELAY master only: pause before the first retry (default: 0.5)
   RETRY_MAX_DELAY    master only: cap for the growing pause between retries (default: 10)
+  HEARTBEAT_INTERVAL master only: seconds between heartbeats to each secondary (default: 1)
+  HEARTBEAT_TIMEOUT  master only: seconds to wait for a heartbeat answer (default: 1)
+  UNHEALTHY_AFTER    master only: missed heartbeats in a row before a secondary is
+                     Unhealthy and retries to it are parked (default: 3)
   LOG_LEVEL          default: INFO
 """
 from __future__ import annotations
@@ -21,6 +25,7 @@ import sys
 
 import uvicorn
 
+from replicated_log.core.health import HeartbeatPolicy
 from replicated_log.core.master import MasterNode
 from replicated_log.core.retry import RetryPolicy
 from replicated_log.core.secondary import SecondaryNode
@@ -41,10 +46,15 @@ def build_app():
             initial_delay=float(os.environ.get("RETRY_INITIAL_DELAY", "0.5")),
             max_delay=float(os.environ.get("RETRY_MAX_DELAY", "10")),
         )
+        heartbeat = HeartbeatPolicy(
+            interval=float(os.environ.get("HEARTBEAT_INTERVAL", "1")),
+            timeout=float(os.environ.get("HEARTBEAT_TIMEOUT", "1")),
+            unhealthy_after=int(os.environ.get("UNHEALTHY_AFTER", "3")),
+        )
         transport = HttpTransport()
-        node = MasterNode(node_id, transport, secondaries, retry=retry)
-        logging.getLogger("replicated_log").info("starting master %s, secondaries=%s, %s",
-                                                 node_id, secondaries, retry)
+        node = MasterNode(node_id, transport, secondaries, retry=retry, heartbeat=heartbeat)
+        logging.getLogger("replicated_log").info("starting master %s, secondaries=%s, %s, %s",
+                                                 node_id, secondaries, retry, heartbeat)
         return create_master_app(node, transport)
 
     if role == "secondary":

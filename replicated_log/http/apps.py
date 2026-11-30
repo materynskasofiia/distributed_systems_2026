@@ -5,7 +5,10 @@ Public API
                   w (optional) = write concern: how many nodes, the master included, must
                   have the message before the reply. 1..1+secondaries; default: all.
               GET  /messages                      -> [{"id": 1, "message": "..."}, ...]
+              GET  /health                        -> each secondary's heartbeat status
   secondary:  GET  /messages                      -> same format
+              GET  /health                        -> {"status": "ok", "boot_id": "..."}
+                  (the master's heartbeat; answers at once, REPLICATION_DELAY doesn't apply)
 Internal (master -> secondary; not part of the client API, by convention)
   secondary:  POST /replicate {"id": 1, "message": "..."} -> {"ack": 1, "boot_id": "..."}
 """
@@ -38,6 +41,7 @@ class ReplicateRequest(BaseModel):
 def create_master_app(node: MasterNode, transport: Optional[HttpTransport] = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        await node.start()  # heartbeats
         yield
         await node.close()  # stop retry loops before closing their HTTP client
         if transport is not None:
@@ -58,6 +62,10 @@ def create_master_app(node: MasterNode, transport: Optional[HttpTransport] = Non
     async def list_messages() -> List[Dict[str, Any]]:
         return [m.to_dict() for m in node.list_messages()]
 
+    @app.get("/health")
+    async def health() -> Dict[str, Any]:
+        return node.health()
+
     return app
 
 
@@ -72,5 +80,9 @@ def create_secondary_app(node: SecondaryNode) -> FastAPI:
     @app.get("/messages")
     async def list_messages() -> List[Dict[str, Any]]:
         return [m.to_dict() for m in node.list_messages()]
+
+    @app.get("/health")
+    async def health() -> Dict[str, Any]:
+        return {"status": "ok", "boot_id": node.boot_id}
 
     return app

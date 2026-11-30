@@ -3,8 +3,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
+from replicated_log.core.health import HealthMonitor, HeartbeatPolicy, Status
 from replicated_log.core.models import Message
 from replicated_log.core.retry import RetryPolicy
 from replicated_log.core.transport import PermanentDeliveryError, Transport
@@ -40,7 +41,8 @@ class MasterNode:
     """Accepts appends, keeps the authoritative log and replicates it to secondaries."""
 
     def __init__(self, node_id: str, transport: Transport, secondaries: Iterable[str],
-                 retry: Optional[RetryPolicy] = None) -> None:
+                 retry: Optional[RetryPolicy] = None,
+                 heartbeat: Optional[HeartbeatPolicy] = None) -> None:
         self.node_id = node_id
         self.transport = transport
         self.secondaries: List[str] = list(secondaries)
@@ -55,6 +57,11 @@ class MasterNode:
         self._in_flight: Set[Tuple[str, int]] = set()
         # Last boot_id seen from each secondary; a change means it restarted empty.
         self._boot_ids: Dict[str, str] = {}
+        # Heartbeats are optional: without a policy (as in the iteration 1-2 tests) every
+        # secondary is always treated as reachable. The monitor is created in start().
+        self.heartbeat = heartbeat
+        self._monitor: Optional[HealthMonitor] = None
+        self._closing = False
         self._log = logging.getLogger(f"replicated_log.master[{node_id}]")
 
     @property
@@ -100,8 +107,38 @@ class MasterNode:
     def list_messages(self) -> List[Message]:
         return list(self._messages)
 
+    async def start(self) -> None:
+        """Start the heartbeats (if configured). Called on app startup."""
+        if self.heartbeat is not None and self._monitor is None:
+            self._monitor = HealthMonitor(self.node_id, self.transport, self.secondaries,
+                                          self.heartbeat, on_answer=self._check_restart)
+            self._monitor.start()
+
+    def health(self) -> Dict[str, Any]:
+        """Each secondary's status, as seen through heartbeats (for GET /health)."""
+        now = time.monotonic()
+        pending: Dict[str, int] = {sid: 0 for sid in self.secondaries}
+        for sid, _ in self._in_flight:
+            pending[sid] += 1
+        report: Dict[str, Any] = {}
+        for sid in self.secondaries:
+            entry: Dict[str, Any] = {"status": "unknown", "pending_messages": pending[sid]}
+            if self._monitor is not None:
+                health = self._monitor.secondaries[sid]
+                entry["status"] = health.status.value
+                entry["missed_heartbeats"] = health.missed
+                entry["last_heartbeat_ago"] = (
+                    None if health.last_answer is None else round(now - health.last_answer, 2))
+            report[sid] = entry
+        return {"secondaries": report}
+
     async def close(self) -> None:
-        """Stop all replication (on shutdown)."""
+        """Stop heartbeats and all replication (on shutdown)."""
+        # See HealthMonitor.close(): cancel() alone can be swallowed by wait_for() on 3.9.
+        self._closing = True
+        if self._monitor is not None:
+            await self._monitor.close()
+            self._monitor = None
         tasks = list(self._replications)
         for task in tasks:
             task.cancel()
@@ -123,12 +160,25 @@ class MasterNode:
         if not task.cancelled():
             task.exception()
 
+    def _is_unhealthy(self, secondary: str) -> bool:
+        return self._monitor is not None and self._monitor.status(secondary) is Status.UNHEALTHY
+
     async def _replicate_to(self, secondary: str, message: Message) -> None:
-        """Deliver `message` to `secondary`, retrying until it ACKs."""
+        """Deliver `message` to `secondary`, retrying until it ACKs.
+
+        While heartbeats say the secondary is Unhealthy, no attempts are made: the
+        retry is parked until a heartbeat is answered, then resumes with a fresh backoff.
+        """
         started = time.monotonic()
         delays = self.retry.delays()
         attempt = 0
-        while True:
+        while not self._closing:
+            if self._is_unhealthy(secondary):
+                self._log.warning("-> %s: unhealthy, parking #%d until heartbeats recover",
+                                  secondary, message.id)
+                await self._monitor.wait_reachable(secondary)  # type: ignore[union-attr]
+                self._log.info("-> %s: reachable again, resuming #%d", secondary, message.id)
+                delays = self.retry.delays()  # start the backoff over
             attempt += 1
             self._log.info("-> %s: sending #%d (attempt %d)", secondary, message.id, attempt)
             try:
@@ -149,6 +199,10 @@ class MasterNode:
                 self._check_restart(secondary, ack.boot_id)
                 return
 
+            if self._is_unhealthy(secondary):
+                self._log.warning("-> %s: attempt %d for #%d failed (%s)",
+                                  secondary, attempt, message.id, reason)
+                continue  # park now instead of sleeping through the backoff
             pause = next(delays)
             self._log.warning("-> %s: attempt %d for #%d failed (%s), retrying in %.2fs",
                               secondary, attempt, message.id, reason, pause)

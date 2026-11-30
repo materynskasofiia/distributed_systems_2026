@@ -4,6 +4,7 @@ import asyncio
 import time
 from typing import Callable, Optional
 
+from replicated_log.core.health import HeartbeatPolicy
 from replicated_log.core.master import MasterNode
 from replicated_log.core.retry import RetryPolicy
 from replicated_log.core.secondary import SecondaryNode
@@ -12,14 +13,20 @@ from tests.harness.mocked_transport import MockedTransport
 TOLERANCE = 0.5  # seconds of scheduling slack allowed on top of an expected delay
 
 
-def make_cluster(retry: Optional[RetryPolicy] = None):
-    """Master + 2 secondaries wired through a MockedTransport."""
+def make_cluster(retry: Optional[RetryPolicy] = None,
+                 heartbeat: Optional[HeartbeatPolicy] = None):
+    """Master + 2 secondaries wired through a MockedTransport.
+
+    With a heartbeat policy, call `await master.start()` to run the heartbeats and
+    `await master.close()` at the end.
+    """
     transport = MockedTransport()
     secondary1 = SecondaryNode("secondary1")
     secondary2 = SecondaryNode("secondary2")
     transport.register(secondary1)
     transport.register(secondary2)
-    master = MasterNode("master", transport, [secondary1.node_id, secondary2.node_id], retry=retry)
+    master = MasterNode("master", transport, [secondary1.node_id, secondary2.node_id],
+                        retry=retry, heartbeat=heartbeat)
     return transport, master, secondary1, secondary2
 
 

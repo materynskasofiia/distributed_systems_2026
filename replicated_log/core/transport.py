@@ -13,12 +13,16 @@ class PermanentDeliveryError(Exception):
 
 
 class Transport(Protocol):
-    """How the master delivers a message to a secondary.
+    """How the master talks to a secondary.
 
     `replicate` returns the secondary's ACK, or raises if this attempt failed. The master
-    adds per-attempt timeouts and retries on top. Production code uses HttpTransport;
+    adds per-attempt timeouts and retries on top. `heartbeat` is a cheap liveness check
+    that returns the secondary's current boot_id. Production code uses HttpTransport;
     tests plug in a MockedTransport that can inject network faults.
     """
 
     async def replicate(self, source: str, target: str, message: Message) -> Ack:
+        ...
+
+    async def heartbeat(self, source: str, target: str) -> str:
         ...

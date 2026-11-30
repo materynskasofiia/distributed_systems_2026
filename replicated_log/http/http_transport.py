@@ -9,7 +9,8 @@ from replicated_log.core.transport import PermanentDeliveryError
 
 
 class HttpTransport:
-    """Real transport: POSTs the message to `<secondary base URL>/replicate`.
+    """Real transport: POSTs the message to `<secondary base URL>/replicate`;
+    heartbeats are `GET <secondary base URL>/health`.
 
     The ACK is a 2xx response `{"ack": <message id>, "boot_id": ...}`; the id is checked
     so an ACK is never matched to the wrong message. Secondary ids are their base URLs,
@@ -44,6 +45,12 @@ class HttpTransport:
         if body.get("ack") != message.id:
             raise RuntimeError(f"{target} acknowledged {body.get('ack')!r}, expected {message.id}")
         return Ack(message_id=message.id, boot_id=str(body["boot_id"]))
+
+    async def heartbeat(self, source: str, target: str) -> str:
+        response = await self._get_client().get(
+            f"{target.rstrip('/')}/health", headers={"X-Source-Node": source})
+        response.raise_for_status()
+        return str(response.json()["boot_id"])
 
     async def aclose(self) -> None:
         if self._client is not None:

@@ -1,7 +1,8 @@
 """Test harness: an in-process Transport that can simulate network faults.
 
 Lives in tests/ on purpose - production code never contains fault-injection logic.
-Supports delays (iteration 1), reordering (iteration 2) and dropping (iteration 3).
+Supports delays (iteration 1), reordering (iteration 2) and dropping (iteration 3),
+for replication and heartbeats.
 
 Like a real network, a message that is already on its way keeps going even if the
 sender gives up waiting for it (times out): a delayed message still arrives later,
@@ -86,6 +87,13 @@ class MockedTransport:
         self._in_transit.add(delivery)
         delivery.add_done_callback(self._in_transit.discard)
         return await asyncio.shield(delivery)
+
+    async def heartbeat(self, source: str, target: str) -> str:
+        """A dropped link loses heartbeats too; a delay doesn't apply to them (the node
+        is slow at replicating, not dead), like the real secondary's /health."""
+        if (source, target) in self._dropped:
+            await asyncio.Event().wait()
+        return self._nodes[target].boot_id
 
     async def _deliver(self, link: Link, message: Message) -> Ack:
         delay = self._delays.get(link, 0.0)
