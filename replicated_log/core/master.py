@@ -12,6 +12,10 @@ from replicated_log.core.retry import RetryPolicy
 from replicated_log.core.transport import PermanentDeliveryError, Transport
 
 
+class NoQuorumError(Exception):
+    """The master can't reach a majority of nodes, so it is read-only and rejects appends."""
+
+
 async def wait_for_acks(tasks: Sequence["asyncio.Future[None]"], needed: int) -> None:
     """Block until `needed` of the replication tasks have completed (ACKed).
 
@@ -68,17 +72,43 @@ class MasterNode:
         """The master itself plus every secondary."""
         return 1 + len(self.secondaries)
 
+    @property
+    def quorum(self) -> int:
+        """A majority of all nodes, the master included: 2 of 3, 3 of 5, ..."""
+        return self.max_write_concern // 2 + 1
+
+    def available_nodes(self) -> int:
+        """The master plus every secondary that heartbeats don't report as Unhealthy.
+
+        Without heartbeats there is nothing to judge by, so all nodes count.
+        """
+        return 1 + sum(not self._is_unhealthy(sid) for sid in self.secondaries)
+
+    @property
+    def read_only(self) -> bool:
+        return self.available_nodes() < self.quorum
+
     async def append(self, text: str, w: Optional[int] = None) -> Message:
         """Append `text` and return once `w` nodes (the master included) have it.
 
         w=1: master only, replication continues in the background.
         w=2: master + the first secondary to ACK.  None: all nodes.
         If a needed secondary is down, this waits (retrying) until it comes back.
+
+        Raises NoQuorumError, whatever `w` is, while fewer than a majority of nodes are
+        available: then not even background replication could be counted on, so the
+        client is told right away instead of the message being written "into the void".
         """
         if w is None:
             w = self.max_write_concern
         if not 1 <= w <= self.max_write_concern:
             raise ValueError(f"w must be between 1 and {self.max_write_concern}, got {w}")
+        if self.read_only:
+            self._log.warning("rejecting %r: read-only, %d of %d nodes available, quorum is %d",
+                              text, self.available_nodes(), self.max_write_concern, self.quorum)
+            raise NoQuorumError(
+                f"read-only: no quorum ({self.available_nodes()} of {self.max_write_concern} "
+                f"nodes available, {self.quorum} needed); try again later")
 
         # No lock needed: there is no `await` between assigning the id and appending,
         # so on the single-threaded event loop this step is atomic. Concurrent clients
@@ -121,7 +151,12 @@ class MasterNode:
             entry = {"status": "unknown"} if self._monitor is None else self._monitor.report(sid)
             entry["pending_messages"] = pending[sid]
             report[sid] = entry
-        return {"secondaries": report}
+        return {
+            "mode": "read-only" if self.read_only else "read-write",
+            "available_nodes": self.available_nodes(),
+            "quorum": self.quorum,
+            "secondaries": report,
+        }
 
     async def close(self) -> None:
         """Stop heartbeats and all replication (on shutdown)."""

@@ -8,6 +8,8 @@
 #    mark S1 unhealthy and its retries are parked; unpause -> everything delivered.
 # 3. docker restart S2 (memory lost): without any new write, the heartbeat reveals the
 #    new boot id and the master resends the whole log.
+# 4. docker pause S1 and S2: the master has no quorum (1 of 3 nodes), goes read-only
+#    and answers 503 even to w=1; reads still work; unpause -> writes accepted again.
 #
 # Usage:  ./scripts/e2e_iteration3.sh
 set -euo pipefail
@@ -102,6 +104,27 @@ eventually "$SECONDARY2" "$ALL6" 15   # heartbeat sees the new boot id -> resend
 echo "S2 -> $(list "$SECONDARY2")   (caught up through heartbeats, no write needed)"
 [[ "$(docker compose logs master)" == *"secondary2:8000 restarted"* ]] || fail "master didn't log the restart"
 t=$(post Msg7 3); echo "Msg7 w=3 -> ${t}s"
-eventually "$SECONDARY2" "$(expected Msg1 Msg2 Msg3 Msg4 Msg5 Msg6 Msg7)" 15
+ALL7=$(expected Msg1 Msg2 Msg3 Msg4 Msg5 Msg6 Msg7)
+eventually "$SECONDARY2" "$ALL7" 15
+
+echo "== 4. docker pause S1 and S2 (no quorum -> read-only)"
+mode() { curl -sf --max-time 2 "$MASTER/health" | python3 -c "import json,sys; print(json.load(sys.stdin)['mode'])"; }
+docker compose pause secondary1 secondary2
+for _ in $(seq 1 10); do [[ "$(mode)" == read-only ]] && break; sleep 1; done
+[[ "$(mode)" == read-only ]] || fail "master should be read-only, it is $(mode)"
+response=$(curl -s -w '\n%{http_code}' -X POST "$MASTER/messages" \
+  -H 'Content-Type: application/json' -d '{"message": "Msg8", "w": 1}')
+code=${response##*$'\n'}
+echo "Msg8 w=1 -> HTTP $code ${response%$'\n'*}"
+[[ "$code" == 503 ]] || fail "expected 503 while read-only, got $code"
+[[ "$(list "$MASTER")" == "$ALL7" ]] || fail "reads should still work and Msg8 must not be stored"
+echo "GET /messages on the master still works: 7 messages"
+docker compose unpause secondary1 secondary2
+for _ in $(seq 1 10); do [[ "$(mode)" == read-write ]] && break; sleep 1; done
+[[ "$(mode)" == read-write ]] || fail "master should be read-write again"
+t=$(post Msg8 3); echo "Msg8 w=3 -> ${t}s (quorum back)"
+ALL8=$(expected Msg1 Msg2 Msg3 Msg4 Msg5 Msg6 Msg7 Msg8)
+eventually "$SECONDARY1" "$ALL8" 15
+eventually "$SECONDARY2" "$ALL8" 15
 
 echo "PASS"

@@ -6,7 +6,8 @@ chooses how long to wait with a **write concern** `w` (tunable semi-synchronous
 replication). Failed deliveries are **retried** until they succeed, so every message
 reaches every secondary **exactly once**, in the **same total order**. **Heartbeats**
 track each secondary's health, so retries to a secondary that is down are paused
-until it comes back.
+until it comes back. Without a **quorum** (a majority of nodes reachable) the master
+goes **read-only** and rejects writes.
 
 Python 3.12 (works on 3.9+), asyncio, FastAPI, httpx. Each node runs in its own Docker container.
 
@@ -19,7 +20,7 @@ Earlier iterations are on the `iteration-1` (fully blocking replication) and
 |-----------|-------------------|-----------------|
 | master    | `POST /messages`  | `{"message": "m1", "w": 2}` → `201 {"id": 1, "message": "m1"}` |
 | master    | `GET /messages`   | `[{"id": 1, "message": "m1"}, ...]` |
-| master    | `GET /health`     | each secondary's status, see [Heartbeats](#heartbeats-and-get-health) |
+| master    | `GET /health`     | read-write or read-only, and each secondary's status, see [Heartbeats](#heartbeats-and-get-health) |
 | secondary | `GET /messages`   | same format |
 | secondary | `GET /health`     | the master's heartbeat: `{"status": "ok", "boot_id": "..."}` |
 | secondary | `POST /replicate` | internal (master → secondary): `{"id": 1, "message": "m1"}` → `{"ack": 1, "boot_id": "..."}` |
@@ -105,7 +106,8 @@ keeps waiting until it is back.
 curl localhost:8000/health
 ```
 ```json
-{"secondaries": {
+{"mode": "read-write", "available_nodes": 2, "quorum": 2,
+ "secondaries": {
   "http://secondary1:8000": {"status": "unhealthy", "pending_messages": 2,
                              "missed_heartbeats": 3, "last_heartbeat_ago": 4.89},
   "http://secondary2:8000": {"status": "healthy", "pending_messages": 0,
@@ -114,6 +116,23 @@ curl localhost:8000/health
 
 `pending_messages` is how many messages that secondary hasn't ACKed yet.
 `last_heartbeat_ago` is `null` if it never answered.
+
+### Quorum append (read-only mode)
+
+The quorum is a majority of all nodes, the master included: 2 of 3, 3 of 5. The master
+counts itself plus every secondary that is not `unhealthy`. While that is less than the
+quorum, the master is **read-only**: every `POST /messages` gets `503`, even with
+`w=1`, and nothing is stored. Without a majority there's no guarantee the message would
+ever be replicated, so the client is told right away instead of the message going
+"into the void". Reads (`GET /messages`) keep working. As soon as heartbeats bring the
+count back to the quorum, writes are accepted again.
+
+```json
+503 {"detail": "read-only: no quorum (1 of 3 nodes available, 2 needed); try again later"}
+```
+
+An invalid `w` is still `422`: the request is validated first. Appends that were
+accepted before the quorum was lost keep waiting for their write concern as usual.
 
 ## Run with Docker
 
@@ -207,6 +226,13 @@ injection lives only in tests; production code has none.
   - a `w=3` append waiting through an outage;
   - an idle restarted secondary catching up with no new write;
   - `GET /health` over HTTP.
+- `tests/test_quorum.py`:
+  - the quorum is a majority of all nodes;
+  - one secondary down keeps the quorum;
+  - both down: every `w` is rejected and nothing is stored;
+  - writes resume once a secondary is back;
+  - `503` and read-only `/health` over HTTP;
+  - without heartbeats the master stays read-write.
 - `tests/test_http_api.py`: the real HTTP apps and `HttpTransport`, wired in-process,
   including 5xx being retried and 4xx not.
 
@@ -215,7 +241,7 @@ End-to-end against the Docker containers, with curl:
 ```bash
 ./scripts/e2e_iteration1.sh   # all-ACK replication; each POST takes ~max(S1, S2) delay
 ./scripts/e2e_iteration2.sh   # the iteration 2 acceptance test, S2 delayed 10s
-./scripts/e2e_iteration3.sh   # self-check with S2 started late, docker pause, docker restart, heartbeats
+./scripts/e2e_iteration3.sh   # self-check, docker pause, docker restart, heartbeats, read-only
 ```
 
 `e2e_iteration3.sh` runs:
@@ -227,6 +253,8 @@ End-to-end against the Docker containers, with curl:
    `unpause`, everything is delivered.
 3. **`docker restart` S2:** it catches up with the whole log through heartbeats, before
    any new write.
+4. **`docker pause` S1 and S2:** the master goes read-only and answers `503` to a `w=1`
+   write, while `GET /messages` still works. After `unpause`, writes are accepted again.
 
 ## Layout
 

@@ -102,10 +102,12 @@ async def test_idle_restarted_secondary_catches_up_through_heartbeats(start_clus
 
 async def test_health_without_heartbeats_is_unknown():
     _, master, _, _ = make_cluster(FAST)
-    assert master.health() == {"secondaries": {
-        "secondary1": {"status": "unknown", "pending_messages": 0},
-        "secondary2": {"status": "unknown", "pending_messages": 0},
-    }}
+    assert master.health() == {
+        "mode": "read-write", "available_nodes": 3, "quorum": 2,
+        "secondaries": {
+            "secondary1": {"status": "unknown", "pending_messages": 0},
+            "secondary2": {"status": "unknown", "pending_messages": 0},
+        }}
 
 
 async def test_health_endpoints_over_http():

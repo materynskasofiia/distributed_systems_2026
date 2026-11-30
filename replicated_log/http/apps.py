@@ -5,7 +5,9 @@ Public API
                   w (optional) = write concern: how many nodes, the master included, must
                   have the message before the reply. 1..1+secondaries; default: all.
               GET  /messages                      -> [{"id": 1, "message": "..."}, ...]
-              GET  /health                        -> each secondary's heartbeat status
+              POST /messages while read-only (no quorum)       -> 503 {"detail": "read-only: ..."}
+              GET  /health                        -> mode (read-write | read-only), quorum,
+                                                     each secondary's heartbeat status
   secondary:  GET  /messages                      -> same format
               GET  /health                        -> {"status": "ok", "boot_id": "..."}
                   (the master's heartbeat; answers at once, REPLICATION_DELAY doesn't apply)
@@ -20,7 +22,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, StrictInt
 
-from replicated_log.core.master import MasterNode
+from replicated_log.core.master import MasterNode, NoQuorumError
 from replicated_log.core.models import Message
 from replicated_log.core.secondary import SecondaryNode
 from replicated_log.http.http_transport import HttpTransport
@@ -56,6 +58,8 @@ def create_master_app(node: MasterNode, transport: Optional[HttpTransport] = Non
             message = await node.append(request.message, w=request.w)
         except ValueError as error:  # w out of range
             raise HTTPException(status_code=422, detail=str(error))
+        except NoQuorumError as error:  # read-only mode
+            raise HTTPException(status_code=503, detail=str(error))
         return message.to_dict()
 
     @app.get("/messages")
