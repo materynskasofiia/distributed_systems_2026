@@ -9,8 +9,9 @@ import pytest
 from replicated_log.core.master import MasterNode
 from replicated_log.core.models import Message
 from replicated_log.core.secondary import SecondaryNode
+from replicated_log.core.transport import PermanentDeliveryError
 from tests.harness.mocked_transport import MockedTransport
-from tests.helpers import TOLERANCE, eventually, texts, timed
+from tests.helpers import TOLERANCE, eventually, record_arrivals, texts, timed
 
 SLOW = 2.0  # artificial delay on the slow secondary (the task suggests 5-10s; the e2e script uses 10s)
 
@@ -47,19 +48,6 @@ async def test_acceptance_scenario(cluster):
 
     # ...and eventually consistent.
     await eventually(lambda: texts(secondary2) == all_four, timeout=SLOW)
-
-
-def record_arrivals(secondary: SecondaryNode) -> list:
-    """Return a list that fills with message texts in the order `secondary` receives them."""
-    arrivals = []
-    original_receive = secondary.receive
-
-    async def recording_receive(message):
-        arrivals.append(message.text)
-        await original_receive(message)
-
-    secondary.receive = recording_receive
-    return arrivals
 
 
 async def test_reorder_messages(cluster):
@@ -119,7 +107,11 @@ async def test_w1_replicates_in_the_background(cluster):
 
 
 class RefusingTransport(MockedTransport):
-    """Delivery to the `refused` secondaries fails at once, like a connection refused."""
+    """The `refused` secondaries reject every message permanently.
+
+    Since iteration 3 temporary failures (connection refused, timeouts) are retried
+    until they succeed, so only a permanent rejection can fail a delivery.
+    """
 
     def __init__(self, refused) -> None:
         super().__init__()
@@ -127,8 +119,8 @@ class RefusingTransport(MockedTransport):
 
     async def replicate(self, source, target, message):
         if target in self.refused:
-            raise ConnectionError(f"{target} refused the connection")
-        await super().replicate(source, target, message)
+            raise PermanentDeliveryError(f"{target} rejected the message")
+        return await super().replicate(source, target, message)
 
 
 def cluster_refusing(*refused):
@@ -150,7 +142,7 @@ async def test_w2_tolerates_one_failing_secondary():
 @pytest.mark.parametrize("w, refused", [(3, ["secondary1"]), (2, ["secondary1", "secondary2"])])
 async def test_append_fails_when_write_concern_is_unreachable(w, refused):
     master, _ = cluster_refusing(*refused)
-    with pytest.raises(ConnectionError):
+    with pytest.raises(PermanentDeliveryError):
         await master.append("m1", w=w)
 
 

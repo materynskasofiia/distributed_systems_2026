@@ -2,18 +2,15 @@ from __future__ import annotations
 
 import pytest
 
-from replicated_log.core.master import MasterNode
-from replicated_log.core.secondary import SecondaryNode
-from tests.harness.mocked_transport import MockedTransport
+from replicated_log.core.retry import RetryPolicy
+from tests.helpers import make_cluster
 
 
 @pytest.fixture
 def cluster():
-    """Master + 2 secondaries wired through a MockedTransport."""
-    transport = MockedTransport()
-    secondary1 = SecondaryNode("secondary1")
-    secondary2 = SecondaryNode("secondary2")
-    transport.register(secondary1)
-    transport.register(secondary2)
-    master = MasterNode("master", transport, [secondary1.node_id, secondary2.node_id])
-    return transport, master, secondary1, secondary2
+    """Master + 2 secondaries wired through a MockedTransport.
+
+    Iterations 1-2 assume a perfect network where slow just means slow, so the attempt
+    timeout is far above any delay they use (up to 6s) and no retries kick in.
+    """
+    return make_cluster(RetryPolicy(attempt_timeout=30))

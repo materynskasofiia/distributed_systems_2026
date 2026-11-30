@@ -14,6 +14,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 export S1_DELAY=0 S2_DELAY="${S2_DELAY:-10}"
+# A slow secondary is not a failed one here: give each attempt longer than the delay.
+export REPLICATION_TIMEOUT=$(( S2_DELAY + 5 ))
 MASTER=http://localhost:8000 SECONDARY1=http://localhost:8001 SECONDARY2=http://localhost:8002
 
 fail() { echo "FAIL: $*" >&2; exit 1; }

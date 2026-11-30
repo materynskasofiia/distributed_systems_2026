@@ -1,6 +1,10 @@
 # Master + 2 secondaries. Secondary delays are configurable to show blocking replication:
 #   S1_DELAY=5 S2_DELAY=6 docker compose up --build
 # Published ports are bound to 127.0.0.1, so they are reachable from this machine only.
+#
+# The master doesn't depend on the secondaries: it knows them in advance and simply
+# retries until they are up, so any of them can be started later (or stopped/paused).
+# REPLICATION_TIMEOUT (per attempt) must be longer than the secondaries' delays.
 services:
   master:
     build: .
@@ -8,11 +12,11 @@ services:
       ROLE: master
       NODE_ID: master
       SECONDARIES: http://secondary1:8000,http://secondary2:8000
+      REPLICATION_TIMEOUT: ${REPLICATION_TIMEOUT:-5}
+      RETRY_INITIAL_DELAY: ${RETRY_INITIAL_DELAY:-0.5}
+      RETRY_MAX_DELAY: ${RETRY_MAX_DELAY:-10}
     ports:
       - "127.0.0.1:8000:8000"
-    depends_on:
-      - secondary1
-      - secondary2
 
   secondary1:
     build: .

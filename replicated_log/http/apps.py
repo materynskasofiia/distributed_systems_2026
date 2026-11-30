@@ -7,7 +7,7 @@ Public API
               GET  /messages                      -> [{"id": 1, "message": "..."}, ...]
   secondary:  GET  /messages                      -> same format
 Internal (master -> secondary; not part of the client API, by convention)
-  secondary:  POST /replicate {"id": 1, "message": "..."} -> {"ack": 1}
+  secondary:  POST /replicate {"id": 1, "message": "..."} -> {"ack": 1, "boot_id": "..."}
 """
 from __future__ import annotations
 
@@ -39,6 +39,7 @@ def create_master_app(node: MasterNode, transport: Optional[HttpTransport] = Non
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         yield
+        await node.close()  # stop retry loops before closing their HTTP client
         if transport is not None:
             await transport.aclose()
 
@@ -64,9 +65,9 @@ def create_secondary_app(node: SecondaryNode) -> FastAPI:
     app = FastAPI(title=f"Replicated log secondary ({node.node_id})")
 
     @app.post("/replicate")
-    async def replicate(request: ReplicateRequest) -> Dict[str, int]:
-        await node.receive(Message(id=request.id, text=request.message))
-        return {"ack": request.id}
+    async def replicate(request: ReplicateRequest) -> Dict[str, Any]:
+        ack = await node.receive(Message(id=request.id, text=request.message))
+        return {"ack": ack.message_id, "boot_id": ack.boot_id}
 
     @app.get("/messages")
     async def list_messages() -> List[Dict[str, Any]]:

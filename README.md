@@ -1,13 +1,15 @@
-# Replicated Log — Iteration 2
+# Replicated Log — Iteration 3
 
 One **master** and any number of **secondaries**. The master appends messages to an
 in-memory log and replicates each one to every secondary **in parallel**. The client
 chooses how long to wait with a **write concern** `w` (tunable semi-synchronous
-replication), and every node lists messages in the **same total order**.
+replication). Failed deliveries are **retried** until they succeed, so every message
+reaches every secondary **exactly once**, in the **same total order**.
 
 Python 3.12 (works on 3.9+), asyncio, FastAPI, httpx. Each node runs in its own Docker container.
 
-Iteration 1 (fully blocking replication) is on the `iteration-1` branch.
+Earlier iterations are on the `iteration-1` (fully blocking replication) and
+`iteration-2` (write concern, total order) branches.
 
 ## API
 
@@ -16,7 +18,7 @@ Iteration 1 (fully blocking replication) is on the `iteration-1` branch.
 | master    | `POST /messages`  | `{"message": "m1", "w": 2}` → `201 {"id": 1, "message": "m1"}` |
 | master    | `GET /messages`   | `[{"id": 1, "message": "m1"}, ...]` |
 | secondary | `GET /messages`   | same format |
-| secondary | `POST /replicate` | internal (master → secondary): `{"id": 1, "message": "m1"}` → `{"ack": 1}` |
+| secondary | `POST /replicate` | internal (master → secondary): `{"id": 1, "message": "m1"}` → `{"ack": 1, "boot_id": "..."}` |
 
 `POST /replicate` is internal by convention: it's how the master replicates and isn't
 part of the client API, but it isn't blocked. Clients only write through the master.
@@ -35,24 +37,44 @@ first.
 | omitted | all secondaries ACK (iteration 1 behaviour) |
 
 Valid values are integers from `1` to `1 + number of secondaries`; anything else
-(including `true`, `"2"` or `2.0`) gets `422`. A failing secondary only fails the append
-when `w` can no longer be met: with `w=2`, one failure is fine as long as another
-secondary ACKs. Slower replications are never cancelled. Clients don't block each other: a `w=1` append returns
-immediately even while a `w=3` append is still waiting.
+(including `true`, `"2"` or `2.0`) gets `422`. Slower replications are never cancelled.
+Clients don't block each other: a `w=1` append returns immediately even while a `w=3`
+append is still waiting.
 
-### Total order
+### Retries
+
+A delivery that fails is retried until the secondary ACKs it: connection refused,
+an unknown host (a container that isn't started yet), HTTP 5xx, or no ACK within
+`REPLICATION_TIMEOUT` (e.g. a paused container). So if a secondary that `w` needs is
+down, the client waits until it comes back, and other clients are not affected. The
+pause between attempts grows exponentially (0.5s, 1s, 2s, … capped at
+`RETRY_MAX_DELAY`), with random jitter so retries don't all fire at once. A 4xx answer
+can't be fixed by sending the same request again, so it is not retried; it fails the
+append only when `w` can no longer be met.
+
+### Exactly once and total order
 
 The master gives every message a sequential `id` (1, 2, 3, …), and the ACK carries it.
-Messages can reach a secondary out of order (e.g. two quick `w=1` appends replicate
-concurrently). A secondary stores everything it receives, ACKs it, and lists only the
-gap-free prefix. With 1, 2 and 4 received it lists 1, 2, and shows 4 only after 3
-arrives. Re-delivered messages are stored once.
+A retry after a timeout may deliver a message the secondary already has (only the ACK
+was lost or late); the secondary stores each `id` once. Messages can also arrive out
+of order. A secondary stores everything it receives, ACKs it, and lists only the
+gap-free prefix: with 1, 2 and 4 received it lists 1, 2, and shows 4 only after 3
+arrives.
+
+### Catching up after a restart
+
+The log lives in memory, so a restarted secondary comes back empty. Each secondary
+generates a random `boot_id` at startup and includes it in every ACK. When the master
+sees a new `boot_id` from a secondary it already knew, it resends that secondary the
+whole log (deduplication makes any overlap harmless). Messages a secondary missed while
+it was down or paused simply arrive through their retries.
 
 ## Run with Docker
 
 ```bash
 docker compose up --build                     # secondary delays default to 2s and 4s
-S1_DELAY=0 S2_DELAY=10 docker compose up --build
+S1_DELAY=0 S2_DELAY=0 docker compose up --build
+docker compose up -d master secondary1        # start S2 later: docker compose up -d secondary2
 ```
 
 Published ports (bound to `127.0.0.1`, so only this machine can reach them): master
@@ -65,8 +87,10 @@ curl localhost:8001/messages
 curl localhost:8002/messages
 ```
 
-`docker compose logs -f` shows each send and ACK with timings, the `w` used, and messages
-held back because they arrived out of order.
+To simulate failures: `docker compose pause secondary1` / `unpause` (the node keeps its
+memory but stops answering), `docker compose stop secondary1` / `start` or
+`docker compose restart secondary1` (memory is lost). `docker compose logs -f` shows each
+send, ACK, failed attempt and retry pause.
 
 ### Configuration (environment variables)
 
@@ -76,9 +100,15 @@ held back because they arrived out of order.
 | `NODE_ID`             | both      | name used in logs |
 | `PORT`                | both      | HTTP port (default `8000`) |
 | `SECONDARIES`         | master    | comma-separated base URLs of the secondaries |
-| `REPLICATION_TIMEOUT` | master    | HTTP timeout per replication call, seconds (default `60`) |
+| `REPLICATION_TIMEOUT` | master    | seconds to wait for one ACK before retrying (default `5`) |
+| `RETRY_INITIAL_DELAY` | master    | pause before the first retry, seconds (default `0.5`) |
+| `RETRY_MAX_DELAY`     | master    | cap for the growing pause between retries, seconds (default `10`) |
 | `REPLICATION_DELAY`   | secondary | artificial sleep before ACK, seconds (default `0`) |
 | `LOG_LEVEL`           | both      | default `INFO` |
+
+`REPLICATION_TIMEOUT` must be longer than any `REPLICATION_DELAY`: a secondary that
+always answers later than the timeout is treated as unresponsive, and its attempts keep
+timing out.
 
 To add a secondary, add another service to `docker-compose.yml` and its URL to `SECONDARIES`.
 
@@ -90,39 +120,59 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
 ```
 
 The test harness `tests/harness/mocked_transport.py` is an in-process transport that
-simulates network faults: `set_delay(src, dst, s)` / `remove_delay(src, dst)` and
-`reorder_messages(src, dst, messages_count=2)`, which holds the next N messages on a link
-and delivers them in reverse order. The fault injection lives only in tests; production
-code has none.
+simulates network faults:
+
+- `set_delay(src, dst, s)` / `remove_delay(src, dst)`;
+- `reorder_messages(src, dst, messages_count=2)`, which holds the next N messages on a
+  link and delivers them in reverse order;
+- `drop_message(src, dst)` / `remove_drop(src, dst)`, which loses every message on a link
+  (it never arrives and is never ACKed, so the master only notices through its timeout).
+
+As on a real network, a message that is already on its way keeps going even if the
+master stops waiting for it, so a delayed message still arrives late. The fault
+injection lives only in tests; production code has none.
 
 - `tests/test_iteration1.py`: blocking, parallel replication. It runs the harness scenario
   from the task: 5s/6s delays give ~6s, not ~11s.
 - `tests/test_iteration2.py`:
   - the acceptance scenario on the harness;
-  - the reorder scenario (S1 receives m2 before m1 and still lists m1, m2);
+  - the reorder scenarios;
   - `w=2` returning after the faster secondary;
   - `w=1` replicating in the background;
+  - failing secondaries within the write concern;
   - invalid `w`;
   - hiding messages after a gap.
-- `tests/test_http_api.py`: the real HTTP apps and `HttpTransport`, wired in-process.
+- `tests/test_iteration3.py`:
+  - the task's three scenarios: retry with a dropped link, retry + deduplication with a
+    slow secondary, and total order with a dropped m3;
+  - the self-check acceptance test (S2 unreachable at first);
+  - catch-up after a secondary restarts;
+  - no retries on a permanent rejection, and none after shutdown;
+  - backoff timing.
+- `tests/test_http_api.py`: the real HTTP apps and `HttpTransport`, wired in-process,
+  including 5xx being retried and 4xx not.
 
 End-to-end against the Docker containers, with curl:
 
 ```bash
 ./scripts/e2e_iteration1.sh   # all-ACK replication; each POST takes ~max(S1, S2) delay
 ./scripts/e2e_iteration2.sh   # the iteration 2 acceptance test, S2 delayed 10s
+./scripts/e2e_iteration3.sh   # self-check with S2 started late, docker pause, docker restart
 ```
 
-`e2e_iteration2.sh` runs: Msg1 `w=1` and Msg2 `w=2` return immediately. Msg3 `w=3` waits
-~10s for S2. Msg4 `w=1`, sent meanwhile, returns immediately. Meanwhile the master and S1
-have all 4 while S2 has none (inconsistent). After Msg3, S2 has Msg1–Msg3, and then all 4
-(eventually consistent).
+`e2e_iteration3.sh` runs:
+
+1. **Self-check:** only M and S1 are started. Msg1 `w=1`, Msg2 `w=2` and Msg4 `w=1` return
+   immediately, while Msg3 `w=3` waits. After S2 starts, Msg3 returns and S2 lists all 4.
+2. **`docker pause` S1:** a `w=3` append waits and a `w=1` one doesn't. After `unpause`,
+   everything is delivered.
+3. **`docker restart` S2:** it comes back empty, and after the next write it has the whole log.
 
 ## Layout
 
 ```
 replicated_log/
-  core/        models, Transport protocol, MasterNode, SecondaryNode  (no HTTP)
+  core/        models, Transport protocol, RetryPolicy, MasterNode, SecondaryNode  (no HTTP)
   http/        HttpTransport, FastAPI apps
   main.py      entry point; ROLE picks master or secondary
 tests/harness/ MockedTransport (test-only fault injection)
@@ -130,4 +180,4 @@ tests/harness/ MockedTransport (test-only fault injection)
 
 `MasterNode` takes a `Transport`, so the same replication logic runs over HTTP in
 production and over `MockedTransport` in tests. Replication waits through
-`wait_for_acks(tasks, needed=w - 1)`.
+`wait_for_acks(tasks, needed=w - 1)`; each task retries its delivery until it is ACKed.

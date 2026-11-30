@@ -6,7 +6,11 @@
   SECONDARIES        master only: comma-separated base URLs, e.g.
                      http://secondary1:8000,http://secondary2:8000
   REPLICATION_DELAY  secondary only: seconds to sleep before ACK (default: 0)
-  REPLICATION_TIMEOUT master only: HTTP timeout per replication call (default: 60)
+  REPLICATION_TIMEOUT master only: seconds to wait for one ACK before retrying
+                     (default: 5). Must be longer than any REPLICATION_DELAY, or every
+                     attempt to that secondary times out.
+  RETRY_INITIAL_DELAY master only: pause before the first retry (default: 0.5)
+  RETRY_MAX_DELAY    master only: cap for the growing pause between retries (default: 10)
   LOG_LEVEL          default: INFO
 """
 from __future__ import annotations
@@ -18,6 +22,7 @@ import sys
 import uvicorn
 
 from replicated_log.core.master import MasterNode
+from replicated_log.core.retry import RetryPolicy
 from replicated_log.core.secondary import SecondaryNode
 from replicated_log.http.apps import create_master_app, create_secondary_app
 from replicated_log.http.http_transport import HttpTransport
@@ -31,15 +36,22 @@ def build_app():
 
     if role == "master":
         secondaries = [s.strip() for s in os.environ.get("SECONDARIES", "").split(",") if s.strip()]
-        transport = HttpTransport(timeout=float(os.environ.get("REPLICATION_TIMEOUT", "60")))
-        node = MasterNode(node_id, transport, secondaries)
-        logging.getLogger("replicated_log").info("starting master %s, secondaries=%s", node_id, secondaries)
+        retry = RetryPolicy(
+            attempt_timeout=float(os.environ.get("REPLICATION_TIMEOUT", "5")),
+            initial_delay=float(os.environ.get("RETRY_INITIAL_DELAY", "0.5")),
+            max_delay=float(os.environ.get("RETRY_MAX_DELAY", "10")),
+        )
+        transport = HttpTransport()
+        node = MasterNode(node_id, transport, secondaries, retry=retry)
+        logging.getLogger("replicated_log").info("starting master %s, secondaries=%s, %s",
+                                                 node_id, secondaries, retry)
         return create_master_app(node, transport)
 
     if role == "secondary":
         delay = float(os.environ.get("REPLICATION_DELAY", "0"))
         node = SecondaryNode(node_id, delay=delay)
-        logging.getLogger("replicated_log").info("starting secondary %s, delay=%.1fs", node_id, delay)
+        logging.getLogger("replicated_log").info("starting secondary %s, delay=%.1fs, boot id %s",
+                                                 node_id, delay, node.boot_id)
         return create_secondary_app(node)
 
     sys.exit("ROLE must be 'master' or 'secondary'")

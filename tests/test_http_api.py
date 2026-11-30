@@ -1,15 +1,21 @@
 """The HTTP API and HttpTransport, wired together in-process (no network, no Docker)."""
 from __future__ import annotations
 
+import json
 import time
 
 import httpx
+import pytest
 
 from replicated_log.core.master import MasterNode
 from replicated_log.core.secondary import SecondaryNode
 from replicated_log.http.apps import create_master_app, create_secondary_app
+from replicated_log.core.retry import RetryPolicy
+from replicated_log.core.transport import PermanentDeliveryError
 from replicated_log.http.http_transport import HttpTransport
 from tests.helpers import eventually
+
+FAST = RetryPolicy(attempt_timeout=0.5, initial_delay=0.05, max_delay=0.1)
 
 S1, S2 = "http://secondary1", "http://secondary2"
 
@@ -64,6 +70,39 @@ async def test_post_with_w1_does_not_wait_for_slow_secondary():
 
     await eventually(lambda: [m.text for m in secondary.list_messages()] == ["m1"])
     await transport.aclose()
+
+
+def scripted_secondary(statuses):
+    """An httpx transport answering /replicate with the given status codes in turn
+    (then 200 forever); returns it with a list recording each call."""
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        status = statuses[len(calls) - 1] if len(calls) <= len(statuses) else 200
+        if status != 200:
+            return httpx.Response(status, text="scripted failure")
+        message_id = json.loads(request.content)["id"]
+        return httpx.Response(200, json={"ack": message_id, "boot_id": "b1"})
+
+    return httpx.MockTransport(handler), calls
+
+
+async def test_http_5xx_is_retried():
+    mock, calls = scripted_secondary([503, 500])
+    transport = HttpTransport(client=httpx.AsyncClient(transport=mock))
+    master = MasterNode("master", transport, [S1], retry=FAST)
+    await master.append("m1", w=2)
+    assert len(calls) == 3
+
+
+async def test_http_4xx_is_not_retried():
+    mock, calls = scripted_secondary([422])
+    transport = HttpTransport(client=httpx.AsyncClient(transport=mock))
+    master = MasterNode("master", transport, [S1], retry=FAST)
+    with pytest.raises(PermanentDeliveryError):
+        await master.append("m1", w=2)
+    assert len(calls) == 1
 
 
 async def test_post_rejects_invalid_body():
