@@ -48,20 +48,21 @@ append is still waiting.
 ### Retries
 
 A delivery that fails is retried until the secondary ACKs it: connection refused,
-an unknown host (a container that isn't started yet), HTTP 5xx, or no ACK within
-`REPLICATION_TIMEOUT` (e.g. a paused container). So if a secondary that `w` needs is
+an unknown host (a container that isn't started yet), HTTP 5xx, or no ACK within the
+attempt's timeout (e.g. a paused container). So if a secondary that `w` needs is
 down, the client waits until it comes back, and other clients are not affected. The
 pause between attempts grows exponentially (0.5s, 1s, 2s, … capped at
 `RETRY_MAX_DELAY`), with random jitter so retries don't all fire at once. A 4xx answer
 can't be fixed by sending the same request again, so it is not retried; it fails the
 append only when `w` can no longer be met.
 
-Known limitation: a timed-out attempt is not cancelled on the secondary, it keeps
-running there. So an overloaded secondary that answers slower than
-`REPLICATION_TIMEOUT` can be processing several copies of the same message at once.
-Deduplication keeps its log correct, but the duplicates add load. An adaptive timeout
-(longer on each attempt) or load shedding on the secondary (answering `503` right away
-when busy) would reduce this.
+The timeout is **adaptive**: the first attempt waits `REPLICATION_TIMEOUT`, and every
+retry waits twice as long as the one before, up to `REPLICATION_TIMEOUT_MAX` (5s, 10s,
+20s, 30s, …). A timed-out attempt is not cancelled on the secondary, it keeps running
+there. So with a fixed timeout, a secondary that is alive but slower than the timeout
+would get more and more copies of the same message. With a growing timeout, a few
+attempts are enough to outlast its delay. Deduplication makes the copies that do
+arrive harmless.
 
 ### Exactly once and total order
 
@@ -145,7 +146,8 @@ send, ACK, failed attempt, retry pause, health change and parked retry.
 | `NODE_ID`             | both      | name used in logs |
 | `PORT`                | both      | HTTP port (default `8000`) |
 | `SECONDARIES`         | master    | comma-separated base URLs of the secondaries |
-| `REPLICATION_TIMEOUT` | master    | seconds to wait for one ACK before retrying (default `5`) |
+| `REPLICATION_TIMEOUT` | master    | timeout of the first attempt, seconds; doubles on every retry (default `5`) |
+| `REPLICATION_TIMEOUT_MAX` | master | cap for the growing timeout, seconds (default `30`) |
 | `RETRY_INITIAL_DELAY` | master    | pause before the first retry, seconds (default `0.5`) |
 | `RETRY_MAX_DELAY`     | master    | cap for the growing pause between retries, seconds (default `10`) |
 | `HEARTBEAT_INTERVAL`  | master    | seconds between heartbeats to each secondary (default `1`) |
@@ -154,8 +156,8 @@ send, ACK, failed attempt, retry pause, health change and parked retry.
 | `REPLICATION_DELAY`   | secondary | artificial sleep before ACK, seconds (default `0`) |
 | `LOG_LEVEL`           | both      | default `INFO` |
 
-`REPLICATION_TIMEOUT` must be longer than any `REPLICATION_DELAY`: a secondary that
-always answers later than the timeout is treated as unresponsive, and its attempts keep
+`REPLICATION_TIMEOUT_MAX` must be longer than any `REPLICATION_DELAY`: a secondary that
+always answers later than that is treated as unresponsive, and its attempts keep
 timing out.
 
 To add a secondary, add another service to `docker-compose.yml` and its URL to `SECONDARIES`.
@@ -196,7 +198,8 @@ injection lives only in tests; production code has none.
   - the self-check acceptance test (S2 unreachable at first);
   - catch-up after a secondary restarts;
   - no retries on a permanent rejection, and none after shutdown;
-  - backoff timing.
+  - the adaptive timeout limiting the copies sent to a slow secondary;
+  - backoff and timeout growth.
 - `tests/test_heartbeats.py`:
   - healthy → suspected → unhealthy when heartbeats are lost, and back;
   - a slow secondary stays healthy;

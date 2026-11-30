@@ -3,7 +3,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from collections import Counter
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from replicated_log.core.health import HealthMonitor, HeartbeatPolicy, Status
 from replicated_log.core.models import Message
@@ -48,13 +49,11 @@ class MasterNode:
         self.secondaries: List[str] = list(secondaries)
         self.retry = retry or RetryPolicy()
         self._messages: List[Message] = []
-        # The event loop only keeps weak references to tasks. Replication that nobody
-        # awaits any more (w < all) must be referenced here, or it could be
-        # garbage-collected mid-flight.
-        self._replications: Set["asyncio.Task[None]"] = set()
-        # (secondary, message id) pairs currently being delivered, so a catch-up after a
-        # restart doesn't start a second delivery loop for the same message.
-        self._in_flight: Set[Tuple[str, int]] = set()
+        # Deliveries in progress, by (secondary, message id). Two jobs: the event loop
+        # only keeps weak references to tasks, so replication nobody awaits any more
+        # (w < all) must be referenced here or it could be garbage-collected mid-flight;
+        # and a catch-up after a restart skips messages that are already on their way.
+        self._replications: Dict[Tuple[str, int], "asyncio.Task[None]"] = {}
         # Last boot_id seen from each secondary; a change means it restarted empty.
         self._boot_ids: Dict[str, str] = {}
         # Heartbeats are optional: without a policy (as in the iteration 1-2 tests) every
@@ -111,24 +110,16 @@ class MasterNode:
         """Start the heartbeats (if configured). Called on app startup."""
         if self.heartbeat is not None and self._monitor is None:
             self._monitor = HealthMonitor(self.node_id, self.transport, self.secondaries,
-                                          self.heartbeat, on_answer=self._check_restart)
+                                          self.heartbeat, on_answer=self._saw_boot_id)
             self._monitor.start()
 
     def health(self) -> Dict[str, Any]:
         """Each secondary's status, as seen through heartbeats (for GET /health)."""
-        now = time.monotonic()
-        pending: Dict[str, int] = {sid: 0 for sid in self.secondaries}
-        for sid, _ in self._in_flight:
-            pending[sid] += 1
+        pending = Counter(sid for sid, _ in self._replications)  # unACKed, per secondary
         report: Dict[str, Any] = {}
         for sid in self.secondaries:
-            entry: Dict[str, Any] = {"status": "unknown", "pending_messages": pending[sid]}
-            if self._monitor is not None:
-                health = self._monitor.secondaries[sid]
-                entry["status"] = health.status.value
-                entry["missed_heartbeats"] = health.missed
-                entry["last_heartbeat_ago"] = (
-                    None if health.last_answer is None else round(now - health.last_answer, 2))
+            entry = {"status": "unknown"} if self._monitor is None else self._monitor.report(sid)
+            entry["pending_messages"] = pending[sid]
             report[sid] = entry
         return {"secondaries": report}
 
@@ -139,22 +130,20 @@ class MasterNode:
         if self._monitor is not None:
             await self._monitor.close()
             self._monitor = None
-        tasks = list(self._replications)
+        tasks = list(self._replications.values())
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
     def _start_replication(self, secondary: str, message: Message) -> "asyncio.Task[None]":
         key = (secondary, message.id)
-        self._in_flight.add(key)
         task = asyncio.ensure_future(self._replicate_to(secondary, message))
-        self._replications.add(task)
+        self._replications[key] = task
         task.add_done_callback(lambda done: self._replication_finished(done, key))
         return task
 
     def _replication_finished(self, task: "asyncio.Task[None]", key: Tuple[str, int]) -> None:
-        self._replications.discard(task)
-        self._in_flight.discard(key)
+        del self._replications[key]
         # Mark a failure as handled: _replicate_to already logged it, and with w < all
         # nobody else may ever await this task.
         if not task.cancelled():
@@ -166,11 +155,13 @@ class MasterNode:
     async def _replicate_to(self, secondary: str, message: Message) -> None:
         """Deliver `message` to `secondary`, retrying until it ACKs.
 
-        While heartbeats say the secondary is Unhealthy, no attempts are made: the
-        retry is parked until a heartbeat is answered, then resumes with a fresh backoff.
+        Each attempt gets a longer timeout than the one before, and the pause between
+        attempts grows too (see RetryPolicy). While heartbeats say the secondary is
+        Unhealthy, no attempts are made: the retry is parked until a heartbeat is
+        answered, then starts over with the shortest timeout and pause.
         """
         started = time.monotonic()
-        delays = self.retry.delays()
+        timeouts, delays = self.retry.attempt_timeouts(), self.retry.delays()
         attempt = 0
         while not self._closing:
             if self._is_unhealthy(secondary):
@@ -178,43 +169,40 @@ class MasterNode:
                                   secondary, message.id)
                 await self._monitor.wait_reachable(secondary)  # type: ignore[union-attr]
                 self._log.info("-> %s: reachable again, resuming #%d", secondary, message.id)
-                delays = self.retry.delays()  # start the backoff over
+                timeouts, delays = self.retry.attempt_timeouts(), self.retry.delays()
             attempt += 1
-            self._log.info("-> %s: sending #%d (attempt %d)", secondary, message.id, attempt)
+            timeout = next(timeouts)
+            self._log.info("-> %s: sending #%d (attempt %d, timeout %gs)",
+                           secondary, message.id, attempt, timeout)
             try:
                 ack = await asyncio.wait_for(
-                    self.transport.replicate(self.node_id, secondary, message),
-                    timeout=self.retry.attempt_timeout,
-                )
+                    self.transport.replicate(self.node_id, secondary, message), timeout=timeout)
             except PermanentDeliveryError:
                 self._log.exception("-> %s: #%d rejected, not retrying", secondary, message.id)
                 raise
             except asyncio.TimeoutError:
-                reason = f"no ACK within {self.retry.attempt_timeout:g}s"
+                reason = f"no ACK within {timeout:g}s"
             except Exception as error:  # connection refused, DNS failure, HTTP 5xx, ...
                 reason = f"{type(error).__name__}: {error}"
             else:
                 self._log.info("<- %s: ACK for #%d after %.2fs (attempt %d)",
                                secondary, message.id, time.monotonic() - started, attempt)
-                self._check_restart(secondary, ack.boot_id)
+                self._saw_boot_id(secondary, ack.boot_id)
                 return
 
-            if self._is_unhealthy(secondary):
-                self._log.warning("-> %s: attempt %d for #%d failed (%s)",
-                                  secondary, attempt, message.id, reason)
-                continue  # park now instead of sleeping through the backoff
             pause = next(delays)
             self._log.warning("-> %s: attempt %d for #%d failed (%s), retrying in %.2fs",
                               secondary, attempt, message.id, reason, pause)
             await asyncio.sleep(pause)
 
-    def _check_restart(self, secondary: str, boot_id: str) -> None:
-        """Resend the whole log to a secondary that restarted (and so lost its log)."""
+    def _saw_boot_id(self, secondary: str, boot_id: str) -> None:
+        """Called with the boot_id from every ACK and heartbeat. A changed one means the
+        secondary restarted and lost its log, so resend it everything."""
         known = self._boot_ids.get(secondary)
         self._boot_ids[secondary] = boot_id
         if known is None or known == boot_id:
             return
-        missing = [m for m in self._messages if (secondary, m.id) not in self._in_flight]
+        missing = [m for m in self._messages if (secondary, m.id) not in self._replications]
         self._log.warning("%s restarted (new boot id), resending %d messages",
                           secondary, len(missing))
         for message in missing:

@@ -16,7 +16,7 @@ import enum
 import logging
 import time
 from dataclasses import dataclass
-from typing import Callable, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from replicated_log.core.transport import Transport
 
@@ -83,14 +83,14 @@ class HealthMonitor:
         self.transport = transport
         self.policy = policy
         self._on_answer = on_answer
-        self.secondaries: Dict[str, SecondaryHealth] = {
+        self._secondaries: Dict[str, SecondaryHealth] = {
             sid: SecondaryHealth(policy.unhealthy_after) for sid in secondaries}
         self._tasks: List["asyncio.Task[None]"] = []
         self._closing = False
         self._log = logging.getLogger(f"replicated_log.health[{node_id}]")
 
     def start(self) -> None:
-        self._tasks = [asyncio.ensure_future(self._watch(sid)) for sid in self.secondaries]
+        self._tasks = [asyncio.ensure_future(self._watch(sid)) for sid in self._secondaries]
 
     async def close(self) -> None:
         # The flag as well as cancel(): on Python 3.9, wait_for() can swallow a
@@ -102,13 +102,20 @@ class HealthMonitor:
         self._tasks = []
 
     def status(self, secondary: str) -> Status:
-        return self.secondaries[secondary].status
+        return self._secondaries[secondary].status
 
     async def wait_reachable(self, secondary: str) -> None:
-        await self.secondaries[secondary].wait_reachable()
+        await self._secondaries[secondary].wait_reachable()
+
+    def report(self, secondary: str) -> Dict[str, Any]:
+        """One secondary's entry for GET /health."""
+        health = self._secondaries[secondary]
+        ago = None if health.last_answer is None else round(time.monotonic() - health.last_answer, 2)
+        return {"status": health.status.value, "missed_heartbeats": health.missed,
+                "last_heartbeat_ago": ago}
 
     async def _watch(self, secondary: str) -> None:
-        health = self.secondaries[secondary]
+        health = self._secondaries[secondary]
         while not self._closing:
             started = time.monotonic()
             before = health.status

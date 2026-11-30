@@ -6,9 +6,9 @@
   SECONDARIES        master only: comma-separated base URLs, e.g.
                      http://secondary1:8000,http://secondary2:8000
   REPLICATION_DELAY  secondary only: seconds to sleep before ACK (default: 0)
-  REPLICATION_TIMEOUT master only: seconds to wait for one ACK before retrying
-                     (default: 5). Must be longer than any REPLICATION_DELAY, or every
-                     attempt to that secondary times out.
+  REPLICATION_TIMEOUT master only: timeout of the first attempt to deliver a message,
+                     seconds (default: 5). It doubles on every retry, up to
+  REPLICATION_TIMEOUT_MAX                                       (default: 30)
   RETRY_INITIAL_DELAY master only: pause before the first retry (default: 0.5)
   RETRY_MAX_DELAY    master only: cap for the growing pause between retries (default: 10)
   HEARTBEAT_INTERVAL master only: seconds between heartbeats to each secondary (default: 1)
@@ -43,6 +43,7 @@ def build_app():
         secondaries = [s.strip() for s in os.environ.get("SECONDARIES", "").split(",") if s.strip()]
         retry = RetryPolicy(
             attempt_timeout=float(os.environ.get("REPLICATION_TIMEOUT", "5")),
+            max_attempt_timeout=float(os.environ.get("REPLICATION_TIMEOUT_MAX", "30")),
             initial_delay=float(os.environ.get("RETRY_INITIAL_DELAY", "0.5")),
             max_delay=float(os.environ.get("RETRY_MAX_DELAY", "10")),
         )

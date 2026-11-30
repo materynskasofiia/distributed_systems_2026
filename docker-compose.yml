@@ -4,7 +4,8 @@
 #
 # The master doesn't depend on the secondaries: it knows them in advance and simply
 # retries until they are up, so any of them can be started later (or stopped/paused).
-# REPLICATION_TIMEOUT (per attempt) must be longer than the secondaries' delays.
+# REPLICATION_TIMEOUT is the first attempt's timeout; it doubles on every retry, up to
+# REPLICATION_TIMEOUT_MAX.
 services:
   master:
     build: .
@@ -13,6 +14,7 @@ services:
       NODE_ID: master
       SECONDARIES: http://secondary1:8000,http://secondary2:8000
       REPLICATION_TIMEOUT: ${REPLICATION_TIMEOUT:-5}
+      REPLICATION_TIMEOUT_MAX: ${REPLICATION_TIMEOUT_MAX:-30}
       RETRY_INITIAL_DELAY: ${RETRY_INITIAL_DELAY:-0.5}
       RETRY_MAX_DELAY: ${RETRY_MAX_DELAY:-10}
       HEARTBEAT_INTERVAL: ${HEARTBEAT_INTERVAL:-1}

@@ -14,7 +14,8 @@ from tests.harness.mocked_transport import MockedTransport
 from tests.helpers import TOLERANCE, eventually, make_cluster, record_arrivals, texts, timed
 
 # Fast timings so the suite stays quick; the Docker e2e script uses realistic ones.
-FAST = RetryPolicy(attempt_timeout=0.3, initial_delay=0.1, max_delay=0.4)
+# The timeout grows only to 0.6s, so a delay of 1s keeps every attempt timing out.
+FAST = RetryPolicy(attempt_timeout=0.3, max_attempt_timeout=0.6, initial_delay=0.1, max_delay=0.4)
 
 
 async def test_retry_delivers_once_the_link_is_back():
@@ -53,7 +54,7 @@ async def test_retry_with_slow_secondary_stores_the_message_once():
 
 async def test_total_order_waits_for_the_retried_message():
     """Task test 3: m3 is lost, m4 gets through - S1 must not show m4 before m3."""
-    retry = RetryPolicy(attempt_timeout=0.3, initial_delay=1.0, max_delay=1.0)
+    retry = RetryPolicy(attempt_timeout=0.3, max_attempt_timeout=0.3, initial_delay=1.0, max_delay=1.0)
     transport, master, secondary1, _ = make_cluster(retry)
     arrivals = record_arrivals(secondary1)
 
@@ -144,8 +145,25 @@ async def test_close_stops_retrying():
     assert transport.sent[("master", "secondary1", "m1")] == attempts
 
 
+async def test_adaptive_timeout_bounds_copies_to_a_slow_secondary():
+    """A secondary that is alive but slower than the first timeout: each attempt waits
+    twice as long, so the third one (1.2s) outlasts the 1s delay and succeeds."""
+    retry = RetryPolicy(attempt_timeout=0.3, max_attempt_timeout=5, initial_delay=0.1, max_delay=0.1)
+    transport, master, _, secondary2 = make_cluster(retry)
+    transport.set_delay(master, secondary2, 1.0)
+
+    await master.append("m1", w=3)  # returns once the third attempt is ACKed
+    assert transport.sent[("master", "secondary2", "m1")] == 3
+    assert texts(secondary2) == ["m1"]
+
+
 def test_backoff_grows_with_jitter_and_is_capped():
     policy = RetryPolicy(initial_delay=1, max_delay=4)
     pauses = list(itertools.islice(policy.delays(), 6))
     for pause, base in zip(pauses, [1, 2, 4, 4, 4, 4]):
         assert base / 2 <= pause <= base
+
+
+def test_attempt_timeout_doubles_and_is_capped():
+    policy = RetryPolicy(attempt_timeout=0.5, max_attempt_timeout=3)
+    assert list(itertools.islice(policy.attempt_timeouts(), 5)) == [0.5, 1, 2, 3, 3]

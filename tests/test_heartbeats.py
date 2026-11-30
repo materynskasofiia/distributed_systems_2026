@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 
 import httpx
-import pytest
 
 from replicated_log.core.health import HeartbeatPolicy, Status
 from replicated_log.core.master import MasterNode
@@ -15,25 +14,9 @@ from replicated_log.http.apps import create_master_app, create_secondary_app
 from replicated_log.http.http_transport import HttpTransport
 from tests.helpers import TOLERANCE, eventually, make_cluster, texts, timed
 
-FAST = RetryPolicy(attempt_timeout=0.3, initial_delay=0.1, max_delay=0.4)
+FAST = RetryPolicy(attempt_timeout=0.3, max_attempt_timeout=0.6, initial_delay=0.1, max_delay=0.4)
 # Unhealthy after 3 missed heartbeats, i.e. after ~0.3-0.4s of silence.
 HEARTBEAT = HeartbeatPolicy(interval=0.1, timeout=0.1, unhealthy_after=3)
-
-
-@pytest.fixture
-async def start_cluster():
-    """Like make_cluster, but with heartbeats running; stops them after the test."""
-    masters = []
-
-    async def start(retry=FAST, heartbeat=HEARTBEAT):
-        transport, master, secondary1, secondary2 = make_cluster(retry, heartbeat)
-        await master.start()
-        masters.append(master)
-        return transport, master, secondary1, secondary2
-
-    yield start
-    for master in masters:
-        await master.close()
 
 
 def status(master: MasterNode, secondary: str) -> str:
@@ -41,7 +24,7 @@ def status(master: MasterNode, secondary: str) -> str:
 
 
 async def test_lost_heartbeats_make_a_secondary_suspected_then_unhealthy(start_cluster):
-    transport, master, _, _ = await start_cluster()
+    transport, master, _, _ = await start_cluster(FAST, HEARTBEAT)
     await eventually(lambda: status(master, "secondary1") == "healthy")
 
     transport.drop_message(master, "secondary1")
@@ -62,7 +45,7 @@ async def test_lost_heartbeats_make_a_secondary_suspected_then_unhealthy(start_c
 
 async def test_slow_secondary_stays_healthy(start_cluster):
     """Slow is not dead: the replication delay doesn't apply to heartbeats."""
-    transport, master, secondary1, _ = await start_cluster()
+    transport, master, secondary1, _ = await start_cluster(FAST, HEARTBEAT)
     transport.set_delay(master, secondary1, 1.0)
     await master.append("m1", w=1)
     for _ in range(10):
@@ -72,12 +55,12 @@ async def test_slow_secondary_stays_healthy(start_cluster):
 
 
 async def test_retries_are_parked_while_unhealthy(start_cluster):
-    transport, master, secondary1, secondary2 = await start_cluster()
+    transport, master, secondary1, secondary2 = await start_cluster(FAST, HEARTBEAT)
     transport.drop_message(master, secondary1)
     await master.append("m1", w=1)
 
     await eventually(lambda: status(master, "secondary1") == "unhealthy")
-    await asyncio.sleep(FAST.attempt_timeout + 0.1)  # let the attempt in progress time out
+    await asyncio.sleep(FAST.max_attempt_timeout + 0.1)  # let the attempt in progress time out
     attempts = transport.sent[("master", "secondary1", "m1")]
     await asyncio.sleep(1.0)  # would be several retries if they weren't parked
     assert transport.sent[("master", "secondary1", "m1")] == attempts, "no retries while unhealthy"
@@ -92,7 +75,7 @@ async def test_retries_are_parked_while_unhealthy(start_cluster):
 
 async def test_write_concern_waits_through_an_outage(start_cluster):
     """A w=3 append waits (parked) while S2 is unhealthy and returns once it is back."""
-    transport, master, _, secondary2 = await start_cluster()
+    transport, master, _, secondary2 = await start_cluster(FAST, HEARTBEAT)
     transport.drop_message(master, secondary2)
     append = asyncio.ensure_future(master.append("m1", w=3))
 
@@ -107,7 +90,7 @@ async def test_write_concern_waits_through_an_outage(start_cluster):
 
 async def test_idle_restarted_secondary_catches_up_through_heartbeats(start_cluster):
     """No new write needed: the heartbeat carries the new boot_id."""
-    transport, master, _, _ = await start_cluster()
+    transport, master, _, _ = await start_cluster(FAST, HEARTBEAT)
     await master.append("m1", w=3)
     await master.append("m2", w=3)
 

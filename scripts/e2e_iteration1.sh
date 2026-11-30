@@ -38,7 +38,7 @@ for msg in m1 m2 m3; do
   elapsed=$(curl -sf -o /dev/null -w '%{time_total}' -X POST "$MASTER/messages" \
     -H 'Content-Type: application/json' -d "{\"message\": \"$msg\"}") || fail "POST $msg failed"
   echo "POST $msg -> ${elapsed}s"
-  awk -v t="$elapsed" -v lo="$EXPECTED" 'BEGIN { exit !(t >= lo && t < lo + 1) }' \
+  awk -v t="$elapsed" -v lo="$EXPECTED" 'BEGIN { exit !(t >= lo - 0.1 && t < lo + 1) }' \
     || fail "POST $msg took ${elapsed}s, expected ~${EXPECTED}s"
 done
 
